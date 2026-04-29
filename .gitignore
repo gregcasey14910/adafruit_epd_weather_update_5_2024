@@ -1,0 +1,8 @@
+# Personal credentials - never commit
+secrets.h
+
+# PlatformIO build artifacts
+.pio/
+
+# VS Code
+.vscode/
