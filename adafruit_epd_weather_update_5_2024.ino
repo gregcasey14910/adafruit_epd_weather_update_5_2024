@@ -9,6 +9,7 @@
 #include <ArduinoJson.h>        //https://github.com/bblanchon/ArduinoJson
 #include <SPI.h>
 #include <WiFiNINA.h>
+#include <Adafruit_SleepyDog.h>  // hardware watchdog: auto-reset if the sketch hangs
 
 #include "secrets.h"
 #include "OpenWeatherMap.h"
@@ -27,6 +28,7 @@
 #include <Fonts/FreeSans9pt7b.h>
 #include <Fonts/FreeSans12pt7b.h>
 #include <Fonts/FreeSans18pt7b.h>
+#include <Fonts/FreeSansBold9pt7b.h>
 #include <Fonts/FreeSansBold12pt7b.h>
 #include <Fonts/FreeSansBold24pt7b.h>
 
@@ -120,6 +122,7 @@ bool wifi_connect(){
   int wifitimeout = 30;
   int wifistatus;
   while ((wifistatus = WiFi.status()) != WL_CONNECTED && wifitimeout > 0) {
+    Watchdog.reset();
     delay(1000);
     Serial.print(".");
     wifitimeout--;
@@ -187,6 +190,7 @@ void wget(String &host, String &path, int port, char *buff)
     // Wait for response with timeout
     unsigned long timeout = millis();
     while (client.available() == 0) {
+      Watchdog.reset();
       if (millis() - timeout > 10000) {
         Serial.println("Client timeout!");
         client.stop();
@@ -204,8 +208,11 @@ void wget(String &host, String &path, int port, char *buff)
     int linelength = 0;
     char lastc = '\0';
     
-    while(client.connected() || client.available()) 
+    // Overall cap on the download so a stalled connection can't loop forever
+    unsigned long readStart = millis();
+    while((client.connected() || client.available()) && (millis() - readStart < 20000))
     {
+      Watchdog.reset();
       while (client.available()) {
         char c = client.read();
         Serial.print(c);
@@ -284,13 +291,107 @@ float getMoonPhase(time_t tdate)
 
 int g_retryCount = 0;
 
+// After this many consecutive failed fetches (~30 s apart), force a reboot.
+#define MAX_RETRIES_BEFORE_REBOOT 20
+
+// ---- Reboot indicator ("R") ----
+// Set on every boot (power-up, watchdog reset, or forced reboot) since RAM is
+// cleared by any reset. Cleared at local midnight or by pressing button A.
+bool g_rebootFlag = true;
+long g_rebootFlagDay = -1;        // local day number when R was first time-stamped
+
+// ---- Simple software clock, synced on each successful fetch ----
+bool          g_clockValid  = false;
+unsigned long g_syncEpoch   = 0;  // UTC seconds at last sync
+unsigned long g_syncMillis  = 0;  // millis() at last sync
+
+void syncClock(unsigned long epoch)
+{
+  if (epoch < 1600000000UL) return;   // reject garbage / unsynced values
+  g_syncEpoch  = epoch;
+  g_syncMillis = millis();
+  g_clockValid = true;
+}
+
+long localDayNumber()
+{
+  unsigned long nowUtc = g_syncEpoch + (millis() - g_syncMillis) / 1000;
+  return (long)((nowUtc + owcdata.timezone) / 86400UL);
+}
+
+// Returns true if the R flag was just cleared because local midnight passed.
+bool checkMidnightClear()
+{
+  if (!g_rebootFlag || !g_clockValid) return false;
+  long today = localDayNumber();
+  if (g_rebootFlagDay < 0) { g_rebootFlagDay = today; return false; }
+  if (today != g_rebootFlagDay) {
+    g_rebootFlag = false;
+    Serial.println("Midnight passed: reboot indicator cleared");
+    return true;
+  }
+  return false;
+}
+
+void forceReboot(const char *why)
+{
+  Serial.print("FORCED REBOOT: ");
+  Serial.println(why);
+  Serial.flush();
+  delay(100);
+  NVIC_SystemReset();
+}
+
+// Call after every g_retryCount++.
+void checkRetryLimit()
+{
+  if (g_retryCount >= MAX_RETRIES_BEFORE_REBOOT)
+    forceReboot("too many consecutive fetch failures");
+}
+
+void drawRebootFlag()
+{
+  if (!g_rebootFlag) return;
+  gfx.setFont(&FreeSansBold9pt7b);
+  gfx.setTextColor(EPD_RED);
+  gfx.setCursor(gfx.width() - getStringLength("R") - 3, 14);
+  gfx.print("R");
+  gfx.setTextColor(EPD_BLACK);
+}
+
+// Echo Way Engineering logo, top-left: red sonar "ping" (dot + 3 arcs),
+// one space, then "EWE" in black. Occupies roughly x 1..33, y 1..11.
+void drawLogo()
+{
+  const int cx = 2, cy = 6;              // ping origin
+  gfx.fillCircle(cx, cy, 1, EPD_RED);
+  const int radii[3] = {3, 5, 7};
+  for (int r : radii) {
+    for (int deg = -45; deg <= 45; deg += 3) {
+      float a = deg * PI / 180.0;
+      gfx.drawPixel(cx + (int)lround(r * cos(a)), cy + (int)lround(r * sin(a)), EPD_RED);
+    }
+  }
+  gfx.setFont();                          // 6x8 system font (same as moon phase name)
+  gfx.setTextColor(EPD_BLACK);
+  gfx.setCursor(cx + 7 + 1 + 6, cy - 3);  // outer arc + 1px + one 6px space
+  gfx.print("EWE");
+}
+
+// Status overlays drawn on every view just before display():
+// logo (top-left), retry count + red R (top-right).
 void drawRetryCount()
 {
+  drawLogo();
+  drawRebootFlag();
   if (g_retryCount == 0) return;
-  gfx.setFont(&FreeSans9pt7b);
+  String n = String(g_retryCount);
+  gfx.setFont(&FreeSansBold9pt7b);
+  int rx = gfx.width() - 3 - (g_rebootFlag ? getStringLength("R") + 4 : 0);
+  gfx.setFont();                          // small, sits left of the R
   gfx.setTextColor(EPD_RED);
-  gfx.setCursor(2, 12);
-  gfx.print(g_retryCount);
+  gfx.setCursor(rx - 6 * n.length(), 3);
+  gfx.print(n);
   gfx.setTextColor(EPD_BLACK);
 }
 
@@ -309,6 +410,7 @@ void displayError(String str)
     gfx.setCursor(10,60);
     gfx.setFont(&FreeSans12pt7b);
     gfx.print(str);
+    Watchdog.reset();
     gfx.display();
     neopixel.setPixelColor(0, neopixel.Color(0, 0, 0));
     neopixel.show();
@@ -324,13 +426,13 @@ void displayHeading(OpenWeatherMapCurrentData &owcdata)
   //strftime(datestr,80,"%a, %d %b %Y",timeinfo);
   strftime(datestr,80,"%a, %b %d",timeinfo);
   gfx.setFont(&FreeSans18pt7b);
-  gfx.setCursor((gfx.width()-getStringLength(datestr))/2,30);
+  gfx.setCursor((gfx.width()-getStringLength(datestr))/2,38);  // top 12px reserved for logo / R
   gfx.print(datestr);
   
   // city
   strftime(datestr,80,"%A",timeinfo);
   gfx.setFont(&FreeSansBold12pt7b);
-  gfx.setCursor((gfx.width()-getStringLength(owcdata.cityName))/2,60);
+  gfx.setCursor((gfx.width()-getStringLength(owcdata.cityName))/2,65);
   gfx.print(owcdata.cityName);
 }
 
@@ -392,6 +494,7 @@ void displayForecast(OpenWeatherMapCurrentData &owcdata, OpenWeatherMapForecastD
 
   displayForecastDays(owcdata, owfdata, count);
   drawRetryCount();
+  Watchdog.reset();  // e-paper refresh blocks ~13.5 s
   gfx.display();
   gfx.powerDown();
   neopixel.setPixelColor(0, neopixel.Color(0, 0, 0));
@@ -469,6 +572,7 @@ void displayAllWeather(OpenWeatherMapCurrentData &owcdata, OpenWeatherMapForecas
 
   displayForecastDays(owcdata, owfdata, count);
   drawRetryCount();
+  Watchdog.reset();  // e-paper refresh blocks ~13.5 s
   gfx.display();
   gfx.powerDown();
   neopixel.setPixelColor(0, neopixel.Color(0, 0, 0));
@@ -513,6 +617,7 @@ void displayCurrentConditions(OpenWeatherMapCurrentData &owcdata)
   gfx.drawCircle(gfx.width()/2 + (gfx.width()/2 + getStringLength(String(itemp)))/2 + 10, 130-26,3,color);
 
   drawRetryCount();
+  Watchdog.reset();  // e-paper refresh blocks ~13.5 s
   gfx.display();
   gfx.powerDown();
   neopixel.setPixelColor(0, neopixel.Color(0, 0, 0));
@@ -585,6 +690,7 @@ void displaySunMoon(OpenWeatherMapCurrentData &owcdata)
   gfx.print(wicon);
 
   drawRetryCount();
+  Watchdog.reset();  // e-paper refresh blocks ~13.5 s
   gfx.display();
   gfx.powerDown();
   neopixel.setPixelColor(0, neopixel.Color(0, 0, 0));
@@ -619,6 +725,12 @@ void setup() {
   if (fv < "1.0.0") {
     Serial.println("Warning: Please upgrade the WiFi firmware");
   }
+
+  // Start the hardware watchdog. If loop() stops feeding it for ~16 s
+  // (e.g. the NINA WiFi chip wedges the SPI bus), the M4 resets itself --
+  // same as pressing the Reset button.
+  int wdtms = Watchdog.enable(16000);
+  Serial.println("Watchdog enabled: " + String(wdtms) + " ms");
 }
 
 void renderCurrentView(uint8_t view)
@@ -637,10 +749,11 @@ void loop() {
   static bool firsttime = true;
   static bool dataValid = false;  // Track if we have valid weather data
 
+  Watchdog.reset();
   int button = readButtons();
   
   // update weather data at specified interval or when button 4 is pressed
-  if((millis() >= (timer + 1000*60*UPDATE_INTERVAL)) || (button == 4) || firsttime)
+  if((millis() - timer >= 1000UL*60*UPDATE_INTERVAL) || (button == 4) || firsttime)  // subtraction form survives millis() rollover
   {
     Serial.println("\n=======================================================");
     Serial.println("Getting weather data...");
@@ -651,6 +764,7 @@ void loop() {
     // --- WiFi connect (single attempt; wifi_connect does full module reset) ---
     if (!wifi_connect()) {
       g_retryCount++;
+      checkRetryLimit();
       Serial.println("WiFi failed. Retry #" + String(g_retryCount) + " in 30 sec");
       if (dataValid) renderCurrentView(lastbutton);
       timer = millis() - (1000*60*UPDATE_INTERVAL) + 30000;
@@ -665,6 +779,7 @@ void loop() {
     if (strlen(data) == 0 || !owclient.updateCurrent(owcdata, data)) {
       Serial.println("Current weather fetch/parse failed");
       g_retryCount++;
+      checkRetryLimit();
       WiFi.end();
       if (dataValid) renderCurrentView(lastbutton);
       timer = millis() - (1000*60*UPDATE_INTERVAL) + 30000;
@@ -685,6 +800,7 @@ void loop() {
     if (!forecastOk) {
       Serial.println("Forecast fetch/parse failed");
       g_retryCount++;
+      checkRetryLimit();
       WiFi.end();
       if (dataValid) renderCurrentView(lastbutton);
       timer = millis() - (1000*60*UPDATE_INTERVAL) + 30000;
@@ -696,9 +812,20 @@ void loop() {
     Serial.println("All weather data updated successfully!");
     g_retryCount = 0;
     dataValid = true;
+    {
+      // Prefer NTP time from the WiFi module; fall back to the weather timestamp
+      unsigned long ntp = WiFi.getTime();
+      syncClock(ntp ? ntp : (unsigned long)owcdata.observationTime);
+      checkMidnightClear();   // redraw below will reflect a cleared R
+    }
     WiFi.end();
     Serial.println("WiFi powered down");
 
+    renderCurrentView(lastbutton);
+  }
+
+  // Clear the R at local midnight even between weather updates
+  if (dataValid && checkMidnightClear()) {
     renderCurrentView(lastbutton);
   }
 
@@ -707,6 +834,12 @@ void loop() {
   }
 
   Serial.print("Button "); Serial.print(button); Serial.println(" pressed");
+
+  // Button A first clears the reboot indicator, then does its normal job
+  if (button == 1 && g_rebootFlag) {
+    g_rebootFlag = false;
+    Serial.println("Reboot indicator cleared by button A");
+  }
 
   if (dataValid && button >= 1 && button <= 3) {
     lastbutton = button;
@@ -717,6 +850,7 @@ void loop() {
   
   // wait until button is released
   while (readButtons()) {
+    Watchdog.reset();
     delay(10);
   }
 
