@@ -291,6 +291,19 @@ float getMoonPhase(time_t tdate)
 
 int g_retryCount = 0;
 
+// Top-left corner of the current view's date header (set while drawing it).
+// The logo is only drawn if it won't overlap this text.
+int g_headerX = 999, g_headerY = 999;
+
+void noteHeader(int x, int baseline, const GFXfont *font, const char *text)
+{
+  int16_t bx, by; uint16_t bw, bh;
+  gfx.setFont(font);
+  gfx.getTextBounds(text, x, baseline, &bx, &by, &bw, &bh);
+  g_headerX = bx;
+  g_headerY = by;
+}
+
 // After this many consecutive failed fetches (~30 s apart), force a reboot.
 #define MAX_RETRIES_BEFORE_REBOOT 20
 
@@ -363,6 +376,12 @@ void drawRebootFlag()
 // one space, then "EWE" in black. Occupies roughly x 1..33, y 1..11.
 void drawLogo()
 {
+  // Logo box is x 1..33, y 1..11. Skip it if the date header would collide.
+  const int LOGO_RIGHT = 33, LOGO_BOTTOM = 11, GAP = 3;
+  if (g_headerX <= LOGO_RIGHT + GAP && g_headerY <= LOGO_BOTTOM + GAP) {
+    Serial.println("Logo skipped: header too wide");
+    return;
+  }
   const int cx = 2, cy = 6;              // ping origin
   gfx.fillCircle(cx, cy, 1, EPD_RED);
   const int radii[3] = {3, 5, 7};
@@ -426,13 +445,15 @@ void displayHeading(OpenWeatherMapCurrentData &owcdata)
   //strftime(datestr,80,"%a, %d %b %Y",timeinfo);
   strftime(datestr,80,"%a, %b %d",timeinfo);
   gfx.setFont(&FreeSans18pt7b);
-  gfx.setCursor((gfx.width()-getStringLength(datestr))/2,38);  // top 12px reserved for logo / R
+  noteHeader((gfx.width()-getStringLength(datestr))/2, 30, &FreeSans18pt7b, datestr);
+  gfx.setFont(&FreeSans18pt7b);
+  gfx.setCursor((gfx.width()-getStringLength(datestr))/2,30);
   gfx.print(datestr);
   
   // city
   strftime(datestr,80,"%A",timeinfo);
   gfx.setFont(&FreeSansBold12pt7b);
-  gfx.setCursor((gfx.width()-getStringLength(owcdata.cityName))/2,65);
+  gfx.setCursor((gfx.width()-getStringLength(owcdata.cityName))/2,60);
   gfx.print(owcdata.cityName);
 }
 
@@ -517,6 +538,8 @@ void displayAllWeather(OpenWeatherMapCurrentData &owcdata, OpenWeatherMapForecas
   // date
   //strftime(datestr,80,"%a, %d %b %Y",timeinfo);
   strftime(datestr,80,"%a, %b %d %Y",timeinfo);
+  gfx.setFont(&FreeSans9pt7b);
+  noteHeader((gfx.width()-getStringLength(datestr))/2, 14, &FreeSans9pt7b, datestr);
   gfx.setFont(&FreeSans9pt7b);
   gfx.setCursor((gfx.width()-getStringLength(datestr))/2,14);
   gfx.print(datestr);
